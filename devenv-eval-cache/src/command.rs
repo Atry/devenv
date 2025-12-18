@@ -10,10 +10,11 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use crate::{
-    db, hash,
+    db,
     internal_log::{InternalLog, Verbosity},
     op::Op,
 };
+use devenv_cache_core::{compute_file_hash, compute_string_hash};
 
 #[derive(Error, Diagnostic, Debug)]
 pub enum CommandError {
@@ -23,45 +24,74 @@ pub enum CommandError {
     Sqlx(#[from] sqlx::Error),
 }
 
+/// Callback type for processing Nix stderr logs.
 type OnStderr = Box<dyn Fn(&InternalLog) + Send>;
 
-pub struct CachedCommand<'a> {
-    pool: &'a sqlx::SqlitePool,
+/// Marker type for NixCommand with caching disabled.
+pub struct NoCache;
+
+/// Cache state for NixCommand with caching enabled.
+pub struct WithCache<'a> {
+    pool: &'a SqlitePool,
     force_refresh: bool,
     extra_paths: Vec<PathBuf>,
     excluded_paths: Vec<PathBuf>,
+}
+
+pub struct NixCommand<Cache> {
+    cache: Cache,
     on_stderr: Option<OnStderr>,
 }
 
-impl<'a> CachedCommand<'a> {
-    pub fn new(pool: &'a SqlitePool) -> Self {
+impl NixCommand<NoCache> {
+    /// Create a NixCommand with caching disabled.
+    pub fn without_caching() -> Self {
         Self {
-            pool,
-            force_refresh: false,
-            extra_paths: Vec::new(),
-            excluded_paths: Vec::new(),
+            cache: NoCache,
+            on_stderr: None,
+        }
+    }
+}
+
+impl<'a> NixCommand<WithCache<'a>> {
+    /// Create a NixCommand with caching enabled.
+    pub fn with_caching(pool: &'a SqlitePool) -> Self {
+        Self {
+            cache: WithCache {
+                pool,
+                force_refresh: false,
+                extra_paths: Vec::new(),
+                excluded_paths: Vec::new(),
+            },
             on_stderr: None,
         }
     }
 
     /// Watch additional paths for changes.
+    ///
+    /// WARN: Be careful watching generated files.
+    /// External tools like direnv are triggered solely by the modification date and don't compare file contents.
+    /// Use [util::write_file_with_lock] to safely write such files.
     pub fn watch_path<P: AsRef<Path>>(&mut self, path: P) -> &mut Self {
-        self.extra_paths.push(path.as_ref().to_path_buf());
+        self.cache.extra_paths.push(path.as_ref().to_path_buf());
         self
     }
 
     /// Remove a path from being watched for changes.
     pub fn unwatch_path<P: AsRef<Path>>(&mut self, path: P) -> &mut Self {
-        self.excluded_paths.push(path.as_ref().to_path_buf());
+        self.cache.excluded_paths.push(path.as_ref().to_path_buf());
         self
     }
 
     /// Force re-evaluation of the command.
     pub fn force_refresh(&mut self) -> &mut Self {
-        self.force_refresh = true;
+        self.cache.force_refresh = true;
         self
     }
+}
 
+impl<C> NixCommand<C> {
+    /// A callback to execute on every Nix stderro log line.
     pub fn on_stderr<F>(&mut self, f: F) -> &mut Self
     where
         F: Fn(&InternalLog) + Send + 'static,
@@ -69,89 +99,53 @@ impl<'a> CachedCommand<'a> {
         self.on_stderr = Some(Box::new(f));
         self
     }
+}
 
-    /// Run a (Nix) command with caching enabled.
+impl NixCommand<NoCache> {
+    /// Run a Nix command without caching.
+    /// Logs are still processed through the on_stderr callback.
+    pub async fn output(mut self, cmd: &mut Command) -> Result<Output, CommandError> {
+        run_nix_command(cmd, self.on_stderr.take()).await
+    }
+}
+
+impl<'a> NixCommand<WithCache<'a>> {
+    /// Run a Nix command with caching enabled.
     ///
     /// If the command has been run before and the files it depends on have not been modified,
     /// the cached output will be returned.
-    pub async fn output(mut self, cmd: &'a mut Command) -> Result<Output, CommandError> {
-        let raw_cmd = format!("{:?}", cmd);
-        let cmd_hash = hash::digest(&raw_cmd);
+    pub async fn output(mut self, cmd: &mut Command) -> Result<Output, CommandError> {
+        let raw_cmd = format!("{cmd:?}");
+        let cmd_hash = compute_string_hash(&raw_cmd);
 
         // Check whether the command has been previously run and the files it depends on have not been changed.
-        if !self.force_refresh {
-            if let Ok(Some(output)) = query_cached_output(self.pool, &cmd_hash).await {
-                return Ok(output);
-            }
+        if !self.cache.force_refresh
+            && let Ok(Some(output)) =
+                query_cached_output(self.cache.pool, &cmd_hash, &self.cache.extra_paths).await
+        {
+            return Ok(output);
         }
 
-        cmd.arg("-vv")
-            .arg("--log-format")
-            .arg("internal-json")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        // Wrap user's on_stderr to also extract ops for caching
+        let (op_tx, op_rx) = std::sync::mpsc::channel();
+        let user_on_stderr = self.on_stderr.take();
 
-        let mut child = cmd.spawn().map_err(CommandError::Io)?;
-
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-
-        let stdout_reader = BufReader::new(stdout);
-        let stderr_reader = BufReader::new(stderr);
-
-        let stdout_thread = std::thread::spawn(move || {
-            let mut output = Vec::new();
-            let mut lines = stdout_reader.lines();
-            while let Some(Ok(line)) = lines.next() {
-                output.extend_from_slice(line.as_bytes());
-                output.push(b'\n');
+        let on_stderr = move |log: &InternalLog| {
+            if let Some(f) = &user_on_stderr {
+                f(log);
             }
-            output
-        });
-
-        let on_stderr = self.on_stderr.take();
-
-        let stderr_thread = std::thread::spawn(move || {
-            let mut raw_lines: Vec<u8> = Vec::new();
-            let mut ops = Vec::new();
-
-            let mut lines = stderr_reader.lines();
-            while let Some(Ok(line)) = lines.next() {
-                if let Some(log) = InternalLog::parse(&line).and_then(Result::ok) {
-                    if let Some(ref f) = &on_stderr {
-                        f(&log);
-                    }
-
-                    if let Some(op) = extract_op_from_log_line(&log) {
-                        ops.push(op);
-                    }
-
-                    // FIX: verbosity
-                    if let Some(msg) = log
-                        .filter_by_level(Verbosity::Info)
-                        .and_then(InternalLog::get_msg)
-                    {
-                        raw_lines.extend_from_slice(msg.as_bytes());
-                        raw_lines.push(b'\n');
-                    }
-                }
+            if let Some(op) = extract_op_from_log_line(log) {
+                let _ = op_tx.send(op);
             }
+        };
 
-            (ops, raw_lines)
-        });
+        let output = run_nix_command(cmd, Some(Box::new(on_stderr))).await?;
 
-        let status = child.wait().map_err(CommandError::Io)?;
-        let stdout = stdout_thread.join().unwrap();
-        let (ops, stderr) = stderr_thread.join().unwrap();
-
-        if !status.success() {
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-                ..Default::default()
-            });
+        if !output.status.success() {
+            return Ok(output);
         }
+
+        let ops: Vec<Op> = op_rx.iter().collect();
 
         let mut env_inputs = Vec::new();
         let mut sources = Vec::new();
@@ -164,10 +158,14 @@ impl<'a> CachedCommand<'a> {
                 | Op::ReadDir { source }
                 | Op::PathExists { source }
                 | Op::TrackedPath { source }
-                    if !self
-                        .excluded_paths
-                        .iter()
-                        .any(|path| source.starts_with(path)) =>
+                    // Filter out paths that don't impact caching
+                    if source.starts_with("/")
+                        && !source.starts_with("/nix/store")
+                        && !self
+                            .cache
+                            .excluded_paths
+                            .iter()
+                            .any(|path| source.starts_with(path)) =>
                 {
                     sources.push(source);
                 }
@@ -183,25 +181,9 @@ impl<'a> CachedCommand<'a> {
         }
 
         // Watch additional paths
-        sources.extend_from_slice(&self.extra_paths);
+        sources.extend_from_slice(&self.cache.extra_paths);
 
-        let now = SystemTime::now();
-        let file_input_futures = sources
-            .into_iter()
-            .map(|source| {
-                tokio::task::spawn_blocking(move || {
-                    FileInputDesc::new(source, now).map_err(CommandError::Io)
-                })
-            })
-            .collect::<Vec<_>>();
-
-        let file_inputs = join_all(file_input_futures)
-            .await
-            .into_iter()
-            .flatten()
-            // TODO: add tracing here
-            .filter_map(Result::ok)
-            .collect::<Vec<_>>();
+        let file_inputs = query_file_inputs(&sources).await;
 
         let mut inputs = file_inputs
             .into_iter()
@@ -210,29 +192,89 @@ impl<'a> CachedCommand<'a> {
             .collect::<Vec<_>>();
 
         inputs.sort();
-        inputs.dedup();
+        inputs.dedup_by(Input::dedup);
 
         let input_hash = Input::compute_input_hash(&inputs);
 
         let _ = db::insert_command_with_inputs(
-            self.pool,
+            self.cache.pool,
             &raw_cmd,
             &cmd_hash,
             &input_hash,
-            &stdout,
+            &output.stdout,
             &inputs,
         )
         .await
         .map_err(CommandError::Sqlx)?;
 
-        Ok(Output {
-            status,
-            stdout,
-            stderr,
-            inputs,
-            ..Default::default()
-        })
+        Ok(Output { inputs, ..output })
     }
+}
+
+/// Run a Nix command with internal-json logging.
+/// Logs are parsed and passed to the on_stderr callback.
+async fn run_nix_command(
+    cmd: &mut Command,
+    on_stderr: Option<OnStderr>,
+) -> Result<Output, CommandError> {
+    cmd.arg("-vv")
+        .arg("--log-format")
+        .arg("internal-json")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(CommandError::Io)?;
+
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+
+    let stdout_reader = BufReader::new(stdout);
+    let stderr_reader = BufReader::new(stderr);
+
+    let stdout_thread = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let mut lines = stdout_reader.lines();
+        while let Some(Ok(line)) = lines.next() {
+            output.extend_from_slice(line.as_bytes());
+            output.push(b'\n');
+        }
+        output
+    });
+
+    let stderr_thread = std::thread::spawn(move || {
+        let mut raw_lines: Vec<u8> = Vec::new();
+
+        let mut lines = stderr_reader.lines();
+        while let Some(Ok(line)) = lines.next() {
+            if let Some(log) = InternalLog::parse(&line).and_then(Result::ok) {
+                if let Some(f) = &on_stderr {
+                    f(&log);
+                }
+
+                if let Some(msg) = log
+                    .filter_by_level(Verbosity::Info)
+                    .and_then(InternalLog::get_msg)
+                {
+                    raw_lines.extend_from_slice(msg.as_bytes());
+                    raw_lines.push(b'\n');
+                }
+            }
+        }
+
+        raw_lines
+    });
+
+    let status = child.wait().map_err(CommandError::Io)?;
+    let stdout = stdout_thread.join().unwrap();
+    let stderr = stderr_thread.join().unwrap();
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+        inputs: vec![],
+        cache_hit: false,
+    })
 }
 
 /// Check whether the command supports the flags required for caching.
@@ -269,10 +311,12 @@ impl Input {
     }
 
     pub fn compute_input_hash(inputs: &[Self]) -> String {
-        inputs
-            .iter()
-            .filter_map(Input::content_hash)
-            .collect::<String>()
+        compute_string_hash(
+            &inputs
+                .iter()
+                .filter_map(Input::content_hash)
+                .collect::<String>(),
+        )
     }
 
     pub fn partition_refs(inputs: &[Self]) -> (Vec<&FileInputDesc>, Vec<&EnvInputDesc>) {
@@ -288,6 +332,19 @@ impl Input {
 
         (file_inputs, env_inputs)
     }
+
+    pub fn dedup(a: &mut Self, b: &mut Self) -> bool {
+        match (a, b) {
+            (Input::File(f), Input::File(g)) => {
+                f == g
+                    || f.path == g.path
+                        && f.content_hash == g.content_hash
+                        && f.is_directory == g.is_directory
+            }
+            (Self::Env(f), Self::Env(g)) => f == g,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -299,8 +356,12 @@ pub struct FileInputDesc {
 }
 
 impl Ord for FileInputDesc {
+    /// Sort by path first, then by modified_at in reverse order.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.path.cmp(&other.path)
+        match self.path.cmp(&other.path) {
+            std::cmp::Ordering::Equal => other.modified_at.cmp(&self.modified_at),
+            otherwise => otherwise,
+        }
     }
 }
 
@@ -314,6 +375,8 @@ impl FileInputDesc {
     // A fallback system time is required for paths that don't exist.
     // This avoids duplicate entries for paths that don't exist and would only differ in terms of
     // the timestamp of when this function was called.
+    //
+    // All timestamps are truncated to second precision.
     pub fn new(path: PathBuf, fallback_system_time: SystemTime) -> Result<Self, io::Error> {
         let is_directory = path.is_dir();
         let content_hash = if is_directory {
@@ -321,14 +384,17 @@ impl FileInputDesc {
                 .filter_map(Result::ok)
                 .map(|entry| entry.path().to_string_lossy().to_string())
                 .collect::<String>();
-            Some(hash::digest(&paths))
+            Some(compute_string_hash(&paths))
         } else {
-            hash::compute_file_hash(&path).ok()
+            compute_file_hash(&path)
+                .map_err(|e| std::io::Error::other(format!("Failed to compute file hash: {e}")))
+                .ok()
         };
-        let modified_at = path
-            .metadata()
-            .and_then(|p| p.modified())
-            .unwrap_or(fallback_system_time);
+        let modified_at = truncate_to_seconds(
+            path.metadata()
+                .and_then(|p| p.modified())
+                .unwrap_or(fallback_system_time),
+        )?;
         Ok(Self {
             path,
             is_directory,
@@ -359,7 +425,7 @@ impl PartialOrd for EnvInputDesc {
 impl EnvInputDesc {
     pub fn new(name: String) -> Result<Self, io::Error> {
         let value = std::env::var(&name).ok();
-        let content_hash = value.map(hash::digest);
+        let content_hash = value.map(|v| compute_string_hash(&v));
         Ok(Self { name, content_hash })
     }
 }
@@ -411,6 +477,7 @@ impl From<db::EnvInputRow> for EnvInputDesc {
 async fn query_cached_output(
     pool: &SqlitePool,
     cmd_hash: &str,
+    extra_paths: &[PathBuf],
 ) -> Result<Option<Output>, CommandError> {
     let cached_cmd = db::get_command_by_hash(pool, cmd_hash)
         .await
@@ -435,8 +502,16 @@ async fn query_cached_output(
             .chain(envs.into_iter().map(Input::from))
             .collect::<Vec<_>>();
 
+        let extra_file_inputs = query_file_inputs(extra_paths)
+            .await
+            .into_iter()
+            .map(Input::File)
+            .collect::<Vec<_>>();
+
+        inputs.extend(extra_file_inputs);
+
         inputs.sort();
-        inputs.dedup();
+        inputs.dedup_by(Input::dedup);
 
         let mut should_refresh = false;
 
@@ -447,8 +522,10 @@ async fn query_cached_output(
             debug!(
                 old_hash = cmd.input_hash,
                 new_hash = new_input_hash,
-                "Input hashes do not match, refreshing command",
+                "Input hashes don't match. The inputs have been modified since the command was cached. Refreshing command."
             );
+            trace!(inputs = ?inputs, "Inputs");
+
             should_refresh = true;
         }
 
@@ -479,6 +556,7 @@ async fn query_cached_output(
                             if let Input::File(file) = &inputs[index] {
                                 trace!(
                                     input = ?input,
+                                    modified_at = ?modified_at,
                                     "File metadata has been modified, updating modified_at"
                                 );
                                 // TODO: batch with query builder?
@@ -487,14 +565,19 @@ async fn query_cached_output(
                                     .map_err(CommandError::Sqlx)?;
                             }
                         }
-                        FileState::Modified { .. } => {
+                        FileState::Modified {
+                            new_hash,
+                            modified_at,
+                        } => {
                             trace!(
                                 input = ?input,
+                                new_hash,
+                                modified_at = ?modified_at,
                                 "Input has been modified, refreshing command"
                             );
                             should_refresh = true;
                         }
-                        FileState::Removed { .. } => {
+                        FileState::Removed => {
                             trace!(
                                 input = ?input,
                                 "Input has been removed, refreshing command"
@@ -531,24 +614,30 @@ async fn query_cached_output(
     }
 }
 
+async fn query_file_inputs(sources: &[PathBuf]) -> Vec<FileInputDesc> {
+    let now = SystemTime::now();
+    let file_input_futures = sources
+        .iter()
+        .cloned()
+        .map(|source| {
+            tokio::task::spawn_blocking(move || {
+                FileInputDesc::new(source, now).map_err(CommandError::Io)
+            })
+        })
+        .collect::<futures::stream::FuturesUnordered<_>>();
+
+    join_all(file_input_futures)
+        .await
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .collect::<Vec<_>>()
+}
+
 /// Convert a parse log line into into an `Op`.
-/// Filters out paths that don't impact caching.
 fn extract_op_from_log_line(log: &InternalLog) -> Option<Op> {
     match log {
-        InternalLog::Msg { .. } => Op::from_internal_log(log).and_then(|op| match op {
-            Op::EvaluatedFile { ref source }
-            | Op::ReadFile { ref source }
-            | Op::ReadDir { ref source }
-            | Op::CopiedSource { ref source, .. }
-            | Op::PathExists { ref source, .. }
-            | Op::TrackedPath { ref source }
-                if source.starts_with("/") && !source.starts_with("/nix/store") =>
-            {
-                Some(op)
-            }
-            Op::GetEnv { .. } => Some(op),
-            _ => None,
-        }),
+        InternalLog::Msg { .. } => Op::from_internal_log(log),
         _ => None,
     }
 }
@@ -598,9 +687,10 @@ fn check_file_state(file: &FileInputDesc) -> io::Result<FileState> {
             .filter_map(Result::ok)
             .map(|entry| entry.path().to_string_lossy().to_string())
             .collect::<String>();
-        hash::digest(&paths)
+        compute_string_hash(&paths)
     } else {
-        hash::compute_file_hash(&file.path)?
+        compute_file_hash(&file.path)
+            .map_err(|e| std::io::Error::other(format!("Failed to compute file hash: {e}")))?
     };
 
     if Some(&new_hash) == file.content_hash.as_ref() {
@@ -626,12 +716,12 @@ fn check_env_state(env: &EnvInputDesc) -> io::Result<FileState> {
         }
     }
 
-    let new_hash = hash::digest(value.unwrap_or("".into()));
+    let new_hash = compute_string_hash(&value.unwrap_or("".into()));
 
     if Some(&new_hash) != env.content_hash.as_ref() {
         Ok(FileState::Modified {
             new_hash,
-            modified_at: SystemTime::now(),
+            modified_at: truncate_to_seconds(SystemTime::now())?,
         })
     } else {
         Ok(FileState::Unchanged)
@@ -641,8 +731,7 @@ fn check_env_state(env: &EnvInputDesc) -> io::Result<FileState> {
 fn truncate_to_seconds(time: SystemTime) -> io::Result<SystemTime> {
     let duration_since_epoch = time
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "SystemTime before UNIX EPOCH"))?;
-
+        .map_err(|_| io::Error::other("SystemTime before UNIX EPOCH"))?;
     let seconds = duration_since_epoch.as_secs();
     Ok(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
 }
@@ -652,7 +741,7 @@ mod test {
     use super::*;
     use std::fs::File;
     use std::io::Write;
-    use tempdir::TempDir;
+    use tempfile::TempDir;
 
     fn create_file_row(dir: &TempDir, content: &[u8]) -> db::FileInputRow {
         let file_path = dir.path().join("test_file.txt");
@@ -662,7 +751,9 @@ mod test {
         let metadata = file_path.metadata().unwrap();
         let modified_at = metadata.modified().unwrap();
         let truncated_modified_at = truncate_to_seconds(modified_at).unwrap();
-        let content_hash = hash::compute_file_hash(&file_path).unwrap();
+        let content_hash = compute_file_hash(&file_path)
+            .map_err(|e| std::io::Error::other(format!("Failed to compute file hash: {e}")))
+            .unwrap();
 
         db::FileInputRow {
             path: file_path,
@@ -675,25 +766,22 @@ mod test {
 
     #[test]
     fn test_unchanged_file() {
-        let temp_dir = TempDir::new("test_unchanged_file").unwrap();
+        let temp_dir = TempDir::with_prefix("test_unchanged_file").unwrap();
         let file_row = create_file_row(&temp_dir, b"Hello, World!");
 
         assert!(matches!(
             check_file_state(&file_row.into()),
-            Ok(FileState::Unchanged { .. })
+            Ok(FileState::Unchanged)
         ));
     }
 
     #[test]
     fn test_metadata_modified_file() {
-        let temp_dir = TempDir::new("test_metadata_modified_file").unwrap();
+        let temp_dir = TempDir::with_prefix("test_metadata_modified_file").unwrap();
         let file_row = create_file_row(&temp_dir, b"Hello, World!");
 
-        // Sleep to ensure the new modification time is different
-        std::thread::sleep(std::time::Duration::from_secs(1));
-
-        // Update the file's timestamp
-        let new_time = SystemTime::now();
+        // Update the file's timestamp to ensure it's different
+        let new_time = SystemTime::now() + std::time::Duration::from_secs(1);
         let file = File::open(&file_row.path).unwrap();
         file.set_modified(new_time).unwrap();
         drop(file);
@@ -706,14 +794,16 @@ mod test {
 
     #[test]
     fn test_content_modified_file() {
-        let temp_dir = TempDir::new("test_content_modified_file").unwrap();
+        let temp_dir = TempDir::with_prefix("test_content_modified_file").unwrap();
         let file_row = create_file_row(&temp_dir, b"Hello, World!");
-
-        std::thread::sleep(std::time::Duration::from_secs(1));
 
         // Modify the file contents
         let mut file = File::create(&file_row.path).unwrap();
         file.write_all(b"Modified content").unwrap();
+
+        // Set mtime to ensure it's different from original
+        let new_time = SystemTime::now() + std::time::Duration::from_secs(1);
+        file.set_modified(new_time).unwrap();
 
         assert!(matches!(
             check_file_state(&file_row.into()),
@@ -723,7 +813,7 @@ mod test {
 
     #[test]
     fn test_removed_file() {
-        let temp_dir = TempDir::new("test_removed_file").unwrap();
+        let temp_dir = TempDir::with_prefix("test_removed_file").unwrap();
         let file_row = create_file_row(&temp_dir, b"Hello, World!");
 
         // Remove the file
@@ -731,7 +821,43 @@ mod test {
 
         assert!(matches!(
             check_file_state(&file_row.into()),
-            Ok(FileState::Removed { .. })
+            Ok(FileState::Removed)
         ));
+    }
+
+    #[test]
+    fn test_input_dedup_by() {
+        let path = PathBuf::from("test.txt");
+        let content_hash = Some("abc123".to_string());
+        let file1 = Input::File(FileInputDesc {
+            path: path.clone(),
+            is_directory: false,
+            content_hash: content_hash.clone(),
+            modified_at: UNIX_EPOCH,
+        });
+        let file2 = Input::File(FileInputDesc {
+            path: path.clone(),
+            is_directory: false,
+            content_hash: content_hash.clone(),
+            modified_at: UNIX_EPOCH + std::time::Duration::from_secs(1),
+        });
+
+        let mut inputs = vec![file1, file2.clone()];
+        inputs.sort();
+        inputs.dedup_by(Input::dedup);
+        assert!(inputs.len() == 1);
+        assert_eq!(inputs[0], file2);
+    }
+
+    #[test]
+    fn test_truncate_system_time_to_seconds() {
+        let time = SystemTime::now();
+        let truncated_time = truncate_to_seconds(time).unwrap();
+        let duration_since_epoch = truncated_time
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_millis();
+        // Test that the last 3 digits are zeros
+        assert_eq!(duration_since_epoch % 1_000, 0);
     }
 }

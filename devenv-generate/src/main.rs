@@ -1,9 +1,9 @@
-use clap::{crate_version, Parser};
+use clap::{Parser, crate_version};
 use devenv::{
     default_system,
-    log::{self, LogFormat},
+    tracing::{self as devenv_tracing, TraceFormat},
 };
-use miette::{bail, IntoDiagnostic, Result};
+use miette::{IntoDiagnostic, Result, bail};
 use similar::{ChangeTag, TextDiff};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
@@ -17,7 +17,7 @@ struct Cli {
     #[arg(num_args=0.., trailing_var_arg = true)]
     description: Vec<String>,
 
-    #[clap(long, default_value = "https://devenv.new")]
+    #[clap(long, default_value = "https://devenv.new/api/generate")]
     host: String,
 
     #[arg(
@@ -58,11 +58,11 @@ struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Configure the output format of the logs.",
+        help = "Configure the output format of traces.",
         default_value_t,
         value_enum
     )]
-    pub log_format: LogFormat,
+    pub trace_format: TraceFormat,
 }
 
 #[derive(serde::Deserialize)]
@@ -81,14 +81,14 @@ async fn main() -> Result<()> {
     }
 
     let level = if cli.verbose {
-        log::Level::Debug
+        devenv_tracing::Level::Debug
     } else if cli.quiet {
-        log::Level::Silent
+        devenv_tracing::Level::Silent
     } else {
-        log::Level::default()
+        devenv_tracing::Level::default()
     };
 
-    log::init_tracing(level, cli.log_format);
+    devenv_tracing::init_tracing(level, cli.trace_format, None);
 
     let description = if !cli.description.is_empty() {
         Some(cli.description.join(" "))
@@ -96,7 +96,10 @@ async fn main() -> Result<()> {
         None
     };
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(http_client_tls::tls_config())
+        .build()
+        .expect("Failed to create reqwest client");
     let mut request = client
         .post(&cli.host)
         .query(&[("disable_telemetry", cli.disable_telemetry)])
@@ -128,10 +131,10 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            if let Ok(stderr) = String::from_utf8(git_output.stderr) {
-                if !stderr.is_empty() {
-                    warn!("{}", &stderr);
-                }
+            if let Ok(stderr) = String::from_utf8(git_output.stderr)
+                && !stderr.is_empty()
+            {
+                warn!("{}", &stderr);
             }
 
             let body = reqwest::Body::wrap_stream(streamreader);
@@ -215,7 +218,7 @@ fn confirm_overwrite(file: &Path, contents: String) -> Result<()> {
                 ChangeTag::Insert => "\x1b[32m+\x1b[0m",
                 ChangeTag::Equal => " ",
             };
-            print!("{}{}", sign, change);
+            print!("{sign}{change}");
         }
 
         let confirm = dialoguer::Confirm::new()

@@ -14,12 +14,12 @@
 [![Discord channel](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdiscord.com%2Fapi%2Finvites%2FnaMgvexb6q%3Fwith_counts%3Dtrue&query=%24.approximate_member_count&logo=discord&logoColor=white&label=Discord%20users&color=green&style=flat)](https://discord.gg/naMgvexb6q)
 ![License: Apache 2.0](https://img.shields.io/github/license/cachix/devenv)
 [![Version](https://img.shields.io/github/v/release/cachix/devenv?color=green&label=version&sort=semver)](https://github.com/cachix/devenv/releases)
-[![CI](https://github.com/cachix/devenv/actions/workflows/buildtest.yml/badge.svg)](https://github.com/cachix/devenv/actions/workflows/buildtest.yml?branch=main)
+[![CI](https://github.com/cachix/devenv/actions/workflows/release.yml/badge.svg)](https://github.com/cachix/devenv/actions/workflows/release.yml?branch=main)
 
 Running ``devenv init`` generates ``devenv.nix``:
 
 ```nix
-{ pkgs, ... }:
+{ pkgs, lib, config, inputs, ... }:
 
 {
   # https://devenv.sh/basics/
@@ -28,9 +28,31 @@ Running ``devenv init`` generates ``devenv.nix``:
   # https://devenv.sh/packages/
   packages = [ pkgs.git ];
 
-  enterShell = ''
-    hello
+  # https://devenv.sh/languages/
+  # languages.rust.enable = true;
+
+  # https://devenv.sh/processes/
+  # processes.dev.exec = "${lib.getExe pkgs.watchexec} -n -- ls -la";
+
+  # https://devenv.sh/services/
+  # services.postgres.enable = true;
+
+  # https://devenv.sh/scripts/
+  scripts.hello.exec = ''
+    echo hello from $GREET
   '';
+
+  # https://devenv.sh/basics/
+  enterShell = ''
+    hello         # Run scripts directly
+    git --version # Use packages
+  '';
+
+  # https://devenv.sh/tasks/
+  # tasks = {
+  #   "myproj:setup".exec = "mytool build";
+  #   "devenv:enterShell".after = [ "myproj:setup" ];
+  # };
 
   # https://devenv.sh/tests/
   enterTest = ''
@@ -38,20 +60,16 @@ Running ``devenv init`` generates ``devenv.nix``:
     git --version | grep --color=auto "${pkgs.git.version}"
   '';
 
-  # https://devenv.sh/languages/
-  languages.nix.enable = true;
-
-  # https://devenv.sh/scripts/
-  scripts.hello.exec = "echo hello from $GREET";
-
-  # https://devenv.sh/services/
-  services.postgres.enable = true;
+  # https://devenv.sh/outputs/
+  # outputs = {
+  #   rust-app = config.languages.rust.import ./rust-app {};
+  #   python-app = config.languages.python.import ./python-app {};
+  # };
 
   # https://devenv.sh/git-hooks/
-  git-hooks.hooks.shellcheck.enable = true;
+  # git-hooks.hooks.shellcheck.enable = true;
 
-  # https://devenv.sh/processes/
-  processes.ping.exec = "ping localhost";
+  # See full reference at https://devenv.sh/reference/options/
 }
 
 ```
@@ -62,7 +80,7 @@ And ``devenv shell`` activates the environment.
 
 ```
 $ devenv
-https://devenv.sh 1.4.0: Fast, Declarative, Reproducible, and Composable Developer Environments
+https://devenv.sh 1.9.0: Fast, Declarative, Reproducible, and Composable Developer Environments
 
 Usage: devenv [OPTIONS] [COMMAND]
 
@@ -84,41 +102,103 @@ Commands:
   build      Build any attribute in devenv.nix.
   direnvrc   Print a direnvrc that adds devenv support to direnv. See https://devenv.sh/automatic-shell-activation.
   version    Print the version of devenv.
+  mcp        Launch Model Context Protocol server for AI assistants
   help       Print this message or the help of the given subcommand(s)
 
 Options:
   -V, --version
-          Print version information
+          Print version information and exit
+
   -v, --verbose
           Enable additional debug logs.
+
   -q, --quiet
           Silence all logs
+
       --log-format <LOG_FORMAT>
-          Configure the output format of the logs. [default: cli] [possible values: cli, tracing-full]
+          Configure the output format of the logs.
+          
+          [default: cli]
+
+          Possible values:
+          - cli:            The default human-readable log format used in the CLI
+          - tracing-full:   A verbose structured log format used for debugging
+          - tracing-pretty: A pretty human-readable log format used for debugging
+
   -j, --max-jobs <MAX_JOBS>
-          Maximum number of Nix builds at any time. [default: 5]
+          Maximum number of Nix builds at any time.
+          
+          [default: 8]
+
   -u, --cores <CORES>
-          Maximum number CPU cores being used by a single build. [default: 2]
+          Maximum number CPU cores being used by a single build.
+          
+          [default: 2]
+
   -s, --system <SYSTEM>
-          [default: aarch64-darwin]
+          [default: x86_64-linux]
+
   -i, --impure
           Relax the hermeticity of the environment.
-      --eval-cache
-          Cache the results of Nix evaluation.
+
+      --no-eval-cache
+          Disable caching of Nix evaluation results.
+
       --refresh-eval-cache
           Force a refresh of the Nix evaluation cache.
+
       --offline
           Disable substituters and consider all previously downloaded files up-to-date.
+
   -c, --clean [<CLEAN>...]
           Ignore existing environment variables when entering the shell. Pass a list of comma-separated environment variables to let through.
+
       --nix-debugger
           Enter the Nix debugger on failure.
-  -n, --nix-option <NIX_OPTION> <NIX_OPTION>
-          Pass additional options to nix commands, see `man nix.conf` for full list.
-  -o, --override-input <OVERRIDE_INPUT> <OVERRIDE_INPUT>
+
+  -n, --nix-option <NAME> <VALUE>
+          Pass additional options to nix commands.
+          
+          These options are passed directly to Nix using the --option flag.
+          See `man nix.conf` for the full list of available options.
+          
+          Examples:
+            --nix-option sandbox false
+            --nix-option keep-outputs true
+            --nix-option system x86_64-darwin
+
+  -o, --override-input <NAME> <URI>
           Override inputs in devenv.yaml.
+          
+          Examples:
+            --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
+            --override-input nixpkgs path:/path/to/local/nixpkgs
+
+  -O, --option <OPTION> <VALUE>
+          Override configuration options with typed values.
+          
+          OPTION must include a type: <attribute>:<type>
+          Supported types: string, int, float, bool, path, pkg, pkgs
+          
+          Examples:
+            --option languages.rust.channel:string beta
+            --option services.postgres.enable:bool true
+            --option languages.python.version:string 3.10
+            --option packages:pkgs "ncdu git"
+
+  -P, --profile <PROFILE>
+          Activate one or more profiles defined in devenv.nix.
+          
+          Profiles allow you to define different configurations that can be merged with your base configuration.
+          
+          See https://devenv.sh/profiles for more information.
+          
+          Examples:
+            --profile python-3.14
+            --profile backend --profile fast-startup
+
   -h, --help
-          Print help (see more with '--help')
+          Print help (see a summary with '-h')
 ```
 
 ## Documentation

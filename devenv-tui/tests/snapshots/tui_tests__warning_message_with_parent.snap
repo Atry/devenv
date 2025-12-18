@@ -1,0 +1,9 @@
+---
+source: devenv-tui/tests/tui_tests.rs
+expression: output
+---
+⠋ Evaluating devenv.nix
+  • warning: deprecated option 'services.foo' used
+
+
+                                ↑↓ nav • ^e expand

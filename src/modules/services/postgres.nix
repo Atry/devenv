@@ -11,6 +11,26 @@ let
 
   runtimeDir = "${config.env.DEVENV_RUNTIME}/postgres";
 
+  parseListenAddresses = input:
+    let
+      convertSpecialValue = value:
+        if value == "*" || value == "0.0.0.0" then "127.0.0.1"
+        else if value == "::" then "::1"
+        else value;
+    in
+    lib.pipe input [
+      (lib.splitString ",")
+      (map lib.trim)
+      (map convertSpecialValue)
+      (builtins.filter (x: x != ""))
+    ];
+
+  # Fetch the first element of a list or return null if the list is empty.
+  headWithDefault = default: input:
+    if input == [ ]
+    then default
+    else builtins.head input;
+
   postgresPkg =
     if cfg.extensions != null
     then
@@ -61,6 +81,11 @@ let
               GRANT ALL PRIVILEGES ON SCHEMA public TO "${database.user}";
               EOF
             ''}
+              if [ ${q database.initialSQL} != null ]
+              then
+                echo "Running initial SQL on database ${database.name}"
+                echo ${q database.initialSQL} | psql --dbname ${database.name}
+              fi
               ${lib.optionalString (database.schema != null) ''
               echo "Applying database schema on ${database.name}"
               if [ -f "${database.schema}" ]
@@ -157,6 +182,9 @@ let
       echo
     fi
     unset POSTGRES_RUN_INITIAL_SCRIPT
+
+    # Create a file marker to indicate PostgreSQL has completed initialization
+    touch "$PGDATA/.devenv_initialized"
   '';
   startScript = pkgs.writeShellScriptBin "start-postgres" ''
     set -euo pipefail
@@ -212,7 +240,20 @@ in
 
     listen_addresses = lib.mkOption {
       type = types.str;
-      description = "Listen address";
+      description = ''
+        A comma-separated list of TCP/IP address(es) on which the server should listen for connections.
+
+        By default, the server only accepts connections over unix sockets.
+
+        This option is parsed to set the `PGHOST` environment variable.
+
+        Special values:
+          - \'*\' to listen on all available network interfaces.
+          - \'0.0.0.0\' to listen on all available IPv4 network interfaces.
+          - \'::\' to listen on all available IPv6 network interfaces.
+          - \'localhost\' to listen only on the loopback interface.
+          - \'\' (empty string) disables TCP/IP connections and listens only on the unix socket.
+      '';
       default = "";
       example = "127.0.0.1";
     };
@@ -296,6 +337,19 @@ in
               Password of owner of the database (only takes effect if `user` is not `null`).
             '';
           };
+          initialSQL = lib.mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = ''
+              SQL commands to run on this specific database during it's initialization.
+              Multiple SQL expressions can be separated by semicolons.
+            '';
+            example = lib.literalExpression ''
+              CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT);
+              INSERT INTO users (name) VALUES ('admin');
+              CREATE EXTENSION IF NOT EXISTS pg_uuidv7;
+            '';
+          };
         };
       });
       default = [ ];
@@ -320,6 +374,9 @@ in
       description = ''
         Initial SQL commands to run during database initialization. This can be multiple
         SQL expressions separated by a semi-colon.
+        Use `initialScript` for server-wide setup, such as creating roles or configuring
+        global settings. For database-specific initialization, use `initialSQL` within
+        `initialDatabases`.
       '';
       example = lib.literalExpression ''
         CREATE ROLE postgres SUPERUSER;
@@ -344,7 +401,16 @@ in
     packages = [ postgresPkg startScript ];
 
     env.PGDATA = config.env.DEVENV_STATE + "/postgres";
-    env.PGHOST = lib.mkDefault runtimeDir;
+    env.PGHOST =
+      let
+        parsedAddress = headWithDefault null (parseListenAddresses cfg.listen_addresses);
+        host =
+          if cfg.listen_addresses != ""
+          then parsedAddress
+          else runtimeDir;
+      in
+      lib.mkDefault host;
+    # Required for init scripts.
     env.PGPORT = cfg.port;
 
     services.postgres.settings = {
@@ -361,7 +427,16 @@ in
         shutdown.signal = 2;
 
         readiness_probe = {
-          exec.command = "${postgresPkg}/bin/pg_isready -d template1";
+          # pg_isready does not distinguish between a server that is ready and one that's being initialized by initdb.
+          exec.command = ''
+            if [[ -f "$PGDATA/.devenv_initialized" ]]; then
+              ${postgresPkg}/bin/pg_isready -d template1 && \\
+              ${postgresPkg}/bin/psql -c "SELECT 1" template1 > /dev/null 2>&1
+            else
+              echo "Waiting for PostgreSQL initialization to complete..." 2>&1
+              exit 1
+            fi
+          '';
           initial_delay_seconds = 2;
           period_seconds = 10;
           timeout_seconds = 4;

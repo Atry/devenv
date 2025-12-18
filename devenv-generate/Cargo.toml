@@ -1,14 +1,16 @@
 [package]
 name = "devenv-generate"
-version = "1.4.1"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 devenv.workspace = true
+http-client-tls.workspace = true
 
+astral-tokio-tar.workspace = true
+binaryornot.workspace = true
 clap = { workspace = true, features = ["derive"] }
-console.workspace = true
 dialoguer.workspace = true
 indoc.workspace = true
 miette.workspace = true
@@ -16,9 +18,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
-tokio-tar.workspace = true
+tokio-shutdown.workspace = true
 tracing.workspace = true
 tokio-util.workspace = true
 similar.workspace = true
-binaryornot.workspace = true
-once_cell.workspace = true

@@ -1,9 +1,22 @@
+pub mod changelog;
 pub mod cli;
-pub(crate) mod cnix;
-pub mod config;
 mod devenv;
-pub mod log;
+pub mod mcp;
+pub(crate) mod nix;
+pub mod nix_log_bridge;
+pub mod tracing;
+mod util;
 
-pub use cli::{default_system, GlobalOptions};
-pub use devenv::{Devenv, DevenvOptions, DIRENVRC, DIRENVRC_VERSION};
+#[cfg(feature = "snix")]
+pub use devenv_snix_backend;
+
+pub use devenv::{
+    DIRENVRC, DIRENVRC_VERSION, Devenv, DevenvOptions, ProcessOptions, RunMode, ShellCommand,
+};
 pub use devenv_tasks as tasks;
+
+// Re-export core types from devenv-core for convenience
+pub use devenv_core::{
+    CachixCacheInfo, CachixManager, CachixPaths, Config, DevenvPaths, GlobalOptions, NixArgs,
+    NixBackend, Options, SecretspecData, default_system,
+};

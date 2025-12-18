@@ -3,10 +3,22 @@
 let
   cfg = config.android;
 
-  androidEnv = pkgs.callPackage "${pkgs.path}/pkgs/development/mobile/androidenv" {
-    inherit config pkgs;
+  # Read available package versions from nixpkgs
+  repoJson = builtins.fromJSON (builtins.readFile "${toString pkgs.path}/pkgs/development/mobile/androidenv/repo.json");
+  availableVersions = package: builtins.attrNames repoJson.packages.${package};
+  latestVersion = package: lib.last (builtins.sort builtins.lessThan (availableVersions package));
+
+  androidEnvModule = pkgs.callPackage "${toString pkgs.path}/pkgs/development/mobile/androidenv";
+  androidEnvArgs = {
+    inherit pkgs;
     licenseAccepted = true;
+  }
+  # `config` was removed in https://github.com/NixOS/nixpkgs/commit/807356fa6960fa76767ee7b696530cf5c671bd62
+  # It was only ever used to set a default for `licenseAccepted`.
+  // lib.optionalAttrs (builtins.hasAttr "config" (builtins.functionArgs androidEnvModule)) {
+    config = { };
   };
+  androidEnv = androidEnvModule androidEnvArgs;
 
   sdkArgs = {
     cmdLineToolsVersion = cfg.cmdLineTools.version;
@@ -98,10 +110,12 @@ in
 
     platformTools.version = lib.mkOption {
       type = lib.types.str;
-      default = if cfg.flutter.enable then "34.0.4" else "34.0.5";
+      default = latestVersion "platform-tools";
+      defaultText = lib.literalMD "Latest version in nixpkgs";
       description = ''
         The version of the Android platform tools to install.
-        By default, version 34.0.5 is installed or 34.0.5 if flutter is enabled.
+        Available versions depend on the nixpkgs version.
+        To see available versions, try building with an invalid version; the error message will list all available options.
       '';
     };
 
@@ -125,10 +139,12 @@ in
 
     emulator.version = lib.mkOption {
       type = lib.types.str;
-      default = "34.1.9";
+      default = latestVersion "emulator";
+      defaultText = lib.literalMD "Latest version in nixpkgs";
       description = ''
         The version of the Android Emulator to install.
-        By default, version 34.1.9 is installed.
+        Available versions depend on the nixpkgs version.
+        To see available versions, try building with an invalid version; the error message will list all available options.
       '';
     };
 
@@ -262,23 +278,23 @@ in
 
     # Nested conditional for flutter
     languages = lib.mkMerge [
-      { java.enable = true; }
+      { java.enable = lib.mkDefault true; }
       (lib.mkIf cfg.flutter.enable {
         dart.enable = true;
         # By default, Flutter uses the JDK version that ships Android Studio.
         # Sync with https://developer.android.com/build/jdks
-        java.jdk.package = pkgs.jdk17;
+        java.jdk.package = lib.mkDefault pkgs.jdk17;
       })
       (lib.mkIf cfg.reactNative.enable {
         javascript.enable = true;
         javascript.npm.enable = true;
         # Sync with https://reactnative.dev/docs/set-up-your-environment
-        java.jdk.package = pkgs.jdk17;
+        java.jdk.package = lib.mkDefault pkgs.jdk17;
       })
     ];
 
     env.ANDROID_HOME = "${androidSdk}/libexec/android-sdk";
-    env.ANDROID_NDK_ROOT = "${config.env.ANDROID_HOME}/ndk/";
+    env.ANDROID_NDK_ROOT = "${config.env.ANDROID_HOME}/ndk-bundle";
 
     # override the aapt2 binary that gradle uses with the patched one from the sdk
     env.GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${androidSdk}/libexec/android-sdk/build-tools/${lib.head cfg.buildTools.version}/aapt2";
@@ -288,7 +304,7 @@ in
 
     enterShell = ''
       set -e
-      export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:${pkgs.lib.makeLibraryPath [pkgs.vulkan-loader pkgs.libGL]}:${config.env.ANDROID_HOME}/build-tools/${lib.head cfg.buildTools.version}/lib64/:${config.env.ANDROID_NDK_ROOT}/${lib.head cfg.ndk.version}/toolchains/llvm/prebuilt/linux-x86_64/lib/:$LD_LIBRARY_PATH"
+      export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:${pkgs.lib.makeLibraryPath [pkgs.vulkan-loader pkgs.libGL]}:${config.env.ANDROID_HOME}/build-tools/${lib.head cfg.buildTools.version}/lib64/:${config.env.ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/lib/:$LD_LIBRARY_PATH"
 
       export PATH="$PATH:${config.env.ANDROID_HOME}/tools:${config.env.ANDROID_HOME}/tools/bin:${config.env.ANDROID_HOME}/platform-tools"
       cat <<EOF > local.properties

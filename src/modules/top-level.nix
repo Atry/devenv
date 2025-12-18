@@ -10,6 +10,7 @@ let
       builtins.map (output: drvOrPackage.${output}) drvOrPackage.outputs
     else
       [ drvOrPackage ];
+
   profile = pkgs.buildEnv {
     name = "devenv-profile";
     paths = lib.flatten (builtins.map drvOrPackageToPaths config.packages);
@@ -37,12 +38,8 @@ in
 {
   options = {
     env = lib.mkOption {
-      type = types.submoduleWith {
-        modules = [
-          (env: {
-            config._module.freeformType = types.lazyAttrsOf types.anything;
-          })
-        ];
+      type = types.submodule {
+        freeformType = types.lazyAttrsOf types.anything;
       };
       description = "Environment variables to be exposed inside the developer environment.";
       default = { };
@@ -51,7 +48,7 @@ in
     name = lib.mkOption {
       type = types.nullOr types.str;
       description = "Name of the project.";
-      default = null;
+      default = "devenv-shell";
     };
 
     enterShell = lib.mkOption {
@@ -79,6 +76,18 @@ in
       type = types.listOf types.package;
       description = "A list of packages to expose inside the developer environment. Search available packages using ``devenv search NAME``.";
       default = [ ];
+    };
+
+    inputsFrom = lib.mkOption {
+      type = types.listOf types.package;
+      description = "A list of derivations whose build inputs will be merged into the shell environment.";
+      default = [ ];
+      example = lib.literalExpression ''
+        [
+          pkgs.hello
+          (pkgs.python3.withPackages (ps: [ ps.numpy ps.pandas ]))
+        ]
+      '';
     };
 
     stdenv = lib.mkOption {
@@ -111,6 +120,7 @@ in
         '';
         default = if pkgs.stdenv.isDarwin then pkgs.apple-sdk else null;
         defaultText = lib.literalExpression "if pkgs.stdenv.isDarwin then pkgs.apple-sdk else null";
+        example = lib.literalExpression "pkgs.apple-sdk_15";
       };
     };
 
@@ -260,6 +270,7 @@ in
   };
 
   imports = [
+    ./profiles.nix
     ./info.nix
     ./outputs.nix
     ./files.nix
@@ -270,9 +281,12 @@ in
     ./containers.nix
     ./debug.nix
     ./lib.nix
+    ./machines.nix
     ./tests.nix
     ./cachix.nix
     ./tasks.nix
+    ./changelogs.nix
+    ./flake-compat.nix
   ]
   ++ (listEntries ./languages)
   ++ (listEntries ./services)
@@ -365,8 +379,7 @@ in
       in
       performAssertions (
         (pkgs.mkShell.override { stdenv = config.stdenv; }) ({
-          name = "devenv-shell";
-          hardeningDisable = config.hardeningDisable;
+          inherit (config) hardeningDisable inputsFrom name;
           inherit buildInputs nativeBuildInputs;
           shellHook = ''
             ${lib.optionalString config.devenv.debug "set -x"}
@@ -377,8 +390,6 @@ in
 
     infoSections."env" = lib.mapAttrsToList (name: value: "${name}: ${toString value}") config.env;
     infoSections."packages" = builtins.map (package: package.name) (builtins.filter (package: !(builtins.elem package.name (builtins.attrNames config.scripts))) config.packages);
-
-    _module.args.pkgs = bootstrapPkgs.appendOverlays config.overlays;
 
     ci = [ config.shell ];
     ciDerivation = pkgs.runCommand "ci" { } "echo ${toString config.ci} > $out";

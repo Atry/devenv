@@ -42,7 +42,7 @@ in
     process.manager.args = { "config" = cfg.configFile; };
 
     process.manager.command = lib.mkDefault ''
-      ${cfg.package}/bin/mprocs \
+      ${lib.getExe cfg.package} \
         ${lib.cli.toGNUCommandLineShell { } config.process.manager.args}
     '';
 
@@ -53,11 +53,18 @@ in
       configFile =
         lib.mkDefault (settingsFormat.generate "mprocs.yaml" cfg.settings);
       settings = {
-        procs = lib.mapAttrs
-          (name: value:
-            let scriptPath = pkgs.writeShellScript name value.exec;
-            in { cmd = [ "${scriptPath}" ]; })
-          config.processes;
+        procs =
+          lib.mapAttrs
+            (
+              name: value:
+                let scriptPath = pkgs.writeShellScript name value.exec;
+                in
+                {
+                  cmd = [ scriptPath ];
+                }
+                // lib.optionalAttrs (lib.hasAttr "cwd" value && value.cwd != null) { cwd = value.cwd; }
+            )
+            config.processes;
       };
     };
   };

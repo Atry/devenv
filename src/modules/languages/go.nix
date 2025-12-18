@@ -3,9 +3,35 @@
 let
   cfg = config.languages.go;
 
+  go-overlay = config.lib.getInput {
+    name = "go-overlay";
+    url = "github:purpleclay/go-overlay";
+    attribute = "languages.go.version";
+    follows = [ "nixpkgs" ];
+  };
+
+  go-bin = go-overlay.lib.mkGoBin pkgs;
+
   # Override the buildGoModule function to use the specified Go package.
   buildGoModule = pkgs.buildGoModule.override { go = cfg.package; };
-  buildWithSpecificGo = pkg: pkg.override { inherit buildGoModule; };
+  # A helper function to rebuild a package with the specific Go version.
+  # It expects the package to have a `buildGo*Module` argument in its override function.
+  # This will override multiple buildGo*Module arguments if they exist.
+  buildWithSpecificGo = pkg:
+    let
+      overrideArgs = lib.functionArgs pkg.override;
+      goModuleArgs = lib.filterAttrs (name: _: lib.match "buildGo.*Module" name != null) overrideArgs;
+      goModuleOverrides = lib.mapAttrs (_: _: buildGoModule) goModuleArgs;
+    in
+    if goModuleOverrides != { } then
+      pkg.override goModuleOverrides
+    else
+      throw ''
+        `languages.go` failed to override the Go version for ${pkg.pname or "unknown"}.
+        Expected to find a `buildGo*Module` argument in its override function.
+
+        Found: ${toString (lib.attrNames overrideArgs)}
+      '';
 in
 {
   options.languages.go = {
@@ -18,6 +44,16 @@ in
       description = "The Go package to use.";
     };
 
+    version = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        The Go version to use.
+        This automatically sets the `languages.go.package` using [go-overlay](https://github.com/purpleclay/go-overlay).
+      '';
+      example = "1.22.0";
+    };
+
     enableHardeningWorkaround = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -26,6 +62,11 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    languages.go.package = lib.mkIf (cfg.version != null) (
+      go-bin.versions.${cfg.version}
+        or (throw "Unsupported Go version '${cfg.version}', see https://github.com/purpleclay/go-overlay for supported versions")
+    );
+
     packages = [
       cfg.package
 
